@@ -36,6 +36,7 @@ pub struct Inner {
     pub anchors: Mutex<Vec<Anchor>>,              // verified anchors
     pub inboxes: Mutex<Vec<Anchor>>,              // ≤ 2, where our Beacon says to send to us
     pub name: Mutex<Option<String>>,
+    pub fields: Mutex<Vec<(String, String)>>,     // application data in our Beacon (SPEC §2: other keys)
     pub mine: Mutex<Option<Beacon>>,
     pub beacons: Mutex<HashMap<String, (Beacon, Instant)>>,
     pub held: Mutex<HashMap<String, Beacon>>,     // Beacons connected peers gave us (mesh, SPEC §13)
@@ -51,7 +52,7 @@ impl Peer {
     pub fn new(id: Identity, net: Arc<dyn Net>) -> (Peer, mpsc::Receiver<Event>) {
         let (tx, rx) = mpsc::channel();
         let p = Peer(Arc::new(Inner {
-            id, net, anchors: Mutex::default(), inboxes: Mutex::default(), name: Mutex::default(), mine: Mutex::default(),
+            id, net, anchors: Mutex::default(), inboxes: Mutex::default(), name: Mutex::default(), fields: Mutex::default(), mine: Mutex::default(),
             beacons: Mutex::default(), held: Mutex::default(), seen: Mutex::default(), events: Mutex::new(tx), stop: AtomicBool::new(false),
             #[cfg(feature = "webrtc")]
             rtc: crate::rtc::Rtcs::default(),
@@ -85,12 +86,21 @@ impl Peer {
         let mut fields: Vec<(&str, String)> = Vec::new();
         let name = self.0.name.lock().unwrap().clone();
         if let Some(n) = &name { fields.push(("n", n.clone())) }
+        let extra = self.0.fields.lock().unwrap().clone();
+        for (k, v) in &extra { fields.push((k.as_str(), v.clone())) }
         for a in self.0.inboxes.lock().unwrap().iter() { fields.push(("c", a.line())) }
         fields.push(("v", "2".into()));
         let b = Beacon::make(&self.0.id, &fields, now_ms() * 1000)?;
         *self.0.mine.lock().unwrap() = Some(b.clone());
         Some(b)
     }
+    /// Application data for our Beacon (keys other than n, c, x, v), sent with the next `publish`.
+    pub fn set_fields(&self, fields: Vec<(String, String)>) { *self.0.fields.lock().unwrap() = fields }
+    /// Our inbox anchors (where others reach us; also where we leave post for peers that share them).
+    pub fn inboxes(&self) -> Vec<Anchor> { self.0.inboxes.lock().unwrap().clone() }
+    /// Our X25519 public key (others seal messages to it).
+    pub fn x_pub(&self) -> [u8; 32] { self.0.id.x_pub }
+
     /// Make our address resolvable: put our Beacon on our inbox anchors (they put it in the DHT).
     pub fn publish(&self, name: Option<&str>) -> Result<()> {
         if let Some(n) = name { *self.0.name.lock().unwrap() = Some(n.into()) }
@@ -129,11 +139,32 @@ impl Peer {
         let msg = seal(&self.0.id, &to, &x, &body, b.version() >= 2, now_ms(), exp).ok_or_else(|| Error::other("message too large"))?;
         #[cfg(feature = "webrtc")]
         if self.0.rtc.query(address, "cx_send", dict([("to", Value::from(&to[..])), ("msg", msg.clone().into())])) { return Ok(()) }   // over an open connection: no anchor
+        let inboxes: Vec<Anchor> = b.field("c").iter().filter_map(|l| Anchor::parse(l)).collect();
+        if let Some(e) = exp { self.hold_at(&inboxes, &to, &msg, e); }
         let mut last = Error::other("no inbox line");
-        for a in b.field("c").iter().filter_map(|l| Anchor::parse(l)) {
+        for a in &inboxes {
             match rpc(&*self.0.net, &a.url(), "cx_send", dict([("to", Value::from(&to[..])), ("msg", msg.clone().into())]), T) { Ok(_) => return Ok(()), Err(e) => last = e }
         }
         Err(last)
+    }
+
+    /// Leave a sealed message in post boxes (`cx_hold`, SPEC §14): it waits there until `exp` (≤ 7 days), so it
+    /// arrives even if we are offline when the recipient comes back. Returns how many anchors took it.
+    pub fn hold_at(&self, anchors: &[Anchor], to: &[u8; 32], msg: &[u8], exp: u64) -> usize {
+        anchors.iter().filter(|a| rpc(&*self.0.net, &a.url(), "cx_hold", dict([("to", Value::from(&to[..])), ("msg", msg.to_vec().into()),
+            ("exp", Value::Int(exp as i64))]), T).is_ok()).count()
+    }
+
+    /// Send an app message to a recipient whose keys we already know (no Beacon lookup): to its inboxes (given, else
+    /// ours), and with `keep_ms` also into their post boxes. Ok when at least one anchor took it.
+    pub fn post(&self, to: &[u8; 32], to_x: &[u8; 32], inboxes: &[Anchor], body: J, keep_ms: Option<u64>) -> Result<()> {
+        let exp = keep_ms.map(|k| now_ms() + k.min(crate::crypto::KEEP_MAX));
+        let msg = seal(&self.0.id, to, to_x, &json!({ "app": body }), true, now_ms(), exp).ok_or_else(|| Error::other("message too large"))?;
+        let at = if inboxes.is_empty() { self.inboxes() } else { inboxes.to_vec() };
+        let held = exp.map(|e| self.hold_at(&at, to, &msg, e)).unwrap_or(0);
+        let sent = at.iter().filter(|a| rpc(&*self.0.net, &a.url(), "cx_send", dict([("to", Value::from(&to[..])), ("msg", msg.clone().into())]), T).is_ok()).count();
+        if held + sent == 0 { return Err(Error::other("no anchor took the message")) }
+        Ok(())
     }
 
     /// Poll every inbox for messages (one thread each; 50 s long polls, signed for that anchor and that ack).
