@@ -93,3 +93,25 @@ fn beacons_and_anchor_lines() {
         assert_eq!(a.line(), x["formatted"].as_str().unwrap().split(";q=").next().unwrap());
     }
 }
+
+#[test]
+fn topics() {
+    use corvax::topic::{normalize, topic_id, Record};
+    let v = vectors();
+    for x in v["topic_id"].as_array().unwrap() {
+        let name = x["name"].as_str().unwrap();
+        assert_eq!(normalize(name).unwrap(), x["normalized"].as_str().unwrap());
+        assert_eq!(hex(&topic_id(name).unwrap()), x["id"].as_str().unwrap());
+    }
+    for x in v["topic_record"].as_array().unwrap() {
+        let id = Identity::new(seed(&x["seed"]));
+        let t: [u8; 32] = unhex(x["t"].as_str().unwrap()).unwrap().try_into().unwrap();
+        let r = Record::by(&id, t, x["seq"].as_u64().unwrap(), x["exp"].as_u64().unwrap());
+        assert_eq!(hex(&r.encode()), x["record"].as_str().unwrap(), "same bytes as the JS core");
+        let read = Record::read(&Value::Bytes(unhex(x["record"].as_str().unwrap()).unwrap())).unwrap();
+        assert_eq!(read, r);
+        let mut bad = r.encode(); let n = bad.len(); bad[n - 3] ^= 1;
+        assert!(Record::read(&Value::Bytes(bad)).is_none(), "a changed signature is refused");
+    }
+    assert!(normalize("   ").is_none());
+}

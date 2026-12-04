@@ -5,6 +5,7 @@ pub mod net;
 pub mod peer;
 pub mod record;
 pub mod text;
+pub mod topic;
 #[cfg(feature = "webrtc")]
 pub mod rtc;
 
