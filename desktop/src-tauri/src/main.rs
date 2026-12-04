@@ -186,7 +186,10 @@ fn node_ready(app: AppHandle, args: Ready) {
     if let Some(tray) = app.tray_by_id("main") {
         let _ = tray.set_tooltip(Some(format!("CORVAX node {}…{}", &args.key[..6], if args.line.is_empty() { "" } else { " · anchor" })));
     }
-    let _ = args.port;
+    // The UI window waits on starting.html: the node's homepage only exists once the node listens.
+    if let Some(w) = app.get_webview_window("ui") {
+        if let Ok(url) = tauri::Url::parse(&format!("http://127.0.0.1:{}/", args.port)) { let _ = w.navigate(url); }
+    }
 }
 
 // macOS would otherwise nap the hidden window and stall the node's timers.
