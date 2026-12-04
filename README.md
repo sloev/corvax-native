@@ -2,6 +2,9 @@
 
 Small native apps that run a [CORVAX](https://github.com/sloev/CORVAX) node on your computer or phone, in the background.
 
+The Rust port of CORVAX (the `corvax` crate, its CLI and the ESP32 firmware) now lives in the main repo:
+[CORVAX/rust](https://github.com/sloev/CORVAX/tree/main/rust).
+
 > **Status:** every push builds a [release](https://github.com/sloev/corvax-native/releases/latest):
 > - **Windows:** `.exe` installer 1.6 MB
 > - **macOS:** `.dmg` 6.8 MB, Apple silicon and Intel
